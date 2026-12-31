@@ -12,10 +12,11 @@
 
 // clientsData type
 #include "datastructure.h"
+#include "webserver/cJSON/cJSON.h"
 
 extern const char *regextype[];
 
-// Use TRE instead of GNU regex library (compiled into FTL itself)
+// Use TRE-Engine instead of GNU/MUSL regex libraries
 #define USE_TRE_REGEX
 
 #ifdef USE_TRE_REGEX
@@ -24,26 +25,36 @@ extern const char *regextype[];
 #include <regex.h>
 #endif
 
-// assert_sizeof
-#include "static_assert.h"
+#include <netinet/in.h>
 
 typedef struct {
-	bool available;
-	bool inverted;
-	bool query_type_inverted;
-	enum query_types query_type;
+	bool available :1;
+	struct {
+		bool inverted :1;
+		bool custom_ip4 :1;
+		bool custom_ip6 :1;
+		enum reply_type reply;
+		char *cname_target;
+		struct in_addr addr4;
+		struct in6_addr addr6;
+		uint32_t query_type;
+	} ext;
 	int database_id;
 	char *string;
 	regex_t regex;
 } regexData;
-ASSERT_SIZEOF(regexData, 32, 20, 20);
 
+#define REGEX_MSG_LEN 256
+bool compile_regex(const char *regexin, regexData *regex, char **message);
 unsigned int get_num_regex(const enum regex_type regexid) __attribute__((pure));
-int match_regex(const char *input, const DNSCacheData* dns_cache, const int clientID,
-                const enum regex_type regexid, const bool regextest);
+bool in_regex(const char *domain, DNSCacheData *dns_cache, const int clientID, const enum regex_type regexid);
 void allocate_regex_client_enabled(clientsData *client, const int clientID);
-void reload_per_client_regex(clientsData *client);
+void reload_per_client_regex(clientsData *client, sqlite3 *ftl_db);
 void read_regex_from_database(void);
+bool regex_get_redirect(const int regexID, struct in_addr *addr4, struct in6_addr *addr6);
+void free_regex(void);
+bool check_all_regex(const char *domainin, cJSON *json);
+void resolve_regex_cnames(void);
 
 int regex_test(const bool debug_mode, const bool quiet, const char *domainin, const char *regexin);
 

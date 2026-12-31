@@ -11,10 +11,12 @@
 #include "FTL.h"
 #include "overTime.h"
 #include "shmem.h"
-#include "config.h"
+#include "config/config.h"
 #include "log.h"
 // data getter functions
 #include "datastructure.h"
+// set_gc_interval()
+#include "gc.h"
 
 overTimeData *overTime = NULL;
 
@@ -27,9 +29,13 @@ overTimeData *overTime = NULL;
 static void initSlot(const unsigned int index, const time_t timestamp)
 {
 	// Possible debug printing
-	if(config.debug & DEBUG_OVERTIME)
+	if(config.debug.overtime.v.b)
 	{
-		logg("initSlot(%u, %llu): Zeroing overTime slot", index, (long long)timestamp);
+		char timestr[20];
+		struct tm tm = { 0 };
+		localtime_r(&timestamp, &tm);
+		strftime(timestr, 20, "%Y-%m-%d %H:%M:%S", &tm);
+		log_debug(DEBUG_OVERTIME, "initSlot(%u, %lu): Zeroing overTime slot at %s", index, (unsigned long)timestamp, timestr);
 	}
 
 	// Initialize overTime entry
@@ -41,10 +47,10 @@ static void initSlot(const unsigned int index, const time_t timestamp)
 	overTime[index].forwarded = 0;
 
 	// Zero overTime counter for all known clients
-	for(int clientID = 0; clientID < counters->clients; clientID++)
+	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
 	{
 		// Get client pointer
-		clientsData* client = getClient(clientID, true);
+		clientsData *client = getClient(clientID, true);
 		if(client != NULL)
 		{
 			// Set overTime data to zero
@@ -58,27 +64,42 @@ void initOverTime(void)
 	// Get current timestamp
 	time_t now = time(NULL);
 
-	// The last timestamp (overTime[149]) should be the last interval of this hour
-	// If the current time is 09:35, the last interval is 09:50 - 10:00 (centered at 09:55)
-	time_t timestamp = now - now % 3600 + 3600 - (OVERTIME_INTERVAL / 2);
+	// Get the garbage collection interval
+	const unsigned int GCinterval = set_gc_interval();
 
-	if(config.debug & DEBUG_OVERTIME)
-		logg("initOverTime(): Initializing %i slots from %llu to %llu",
-		     OVERTIME_SLOTS,
-		     (long long)timestamp-OVERTIME_SLOTS*OVERTIME_INTERVAL,
-		     (long long)timestamp);
+	// Get the centered timestamp of the end of the next garbage collection interval
+	// This is necessary to construct all slots until the point where we are moving
+	// the entire overTime structure into the future (i.e., generate "new" slots)
+	//                    Get beginning of       Advance to   Center this interval at
+	//                    previous GC interval   next GC int. 5 minutes less than full
+	//                    vvvvvvvvvvvvvvvvvvvvvv vvvvvvvvvvvv vvvvvvvvvvvvvvvvvvvvvvvvv
+	const time_t newest = now - now % GCinterval + GCinterval - (OVERTIME_INTERVAL / 2);
+	// Oldest timestamp is (OVERTIME_SLOTS-1) times the OVERTIME_INTERVAL in the past
+	const time_t oldest = newest - (OVERTIME_SLOTS-1) * OVERTIME_INTERVAL;
+
+	if(config.debug.overtime.v.b)
+	{
+		char first[20], last[20];
+		struct tm tm_o = { 0 }, tm_n = { 0 };
+		localtime_r(&oldest, &tm_o);
+		localtime_r(&newest, &tm_n);
+		strftime(first, 20, "%Y-%m-%d %H:%M:%S", &tm_o);
+		strftime(last, 20, "%Y-%m-%d %H:%M:%S", &tm_n);
+		log_debug(DEBUG_OVERTIME, "initOverTime(): Initializing %u slots from %s (%lu) to %s (%lu)",
+		          OVERTIME_SLOTS, first, (unsigned long)oldest, last, (unsigned long)newest);
+	}
 
 	// Iterate over overTime
-	for(int i = OVERTIME_SLOTS-1; i >= 0 ; i--)
+	for(unsigned int i = 0; i < OVERTIME_SLOTS; i++)
 	{
-		// Initialize onerTime slot
-		initSlot(i, timestamp);
-		// Prepare for next iteration
-		timestamp -= OVERTIME_INTERVAL;
+		time_t this_slot_ts = oldest + OVERTIME_INTERVAL * i;
+		// Initialize overTime slot
+		initSlot(i, this_slot_ts);
 	}
 }
 
-unsigned int getOverTimeID(time_t timestamp)
+bool warned_about_hwclock = false;
+unsigned int _getOverTimeID(time_t timestamp, const char *file, const int line)
 {
 	// Center timestamp in OVERTIME_INTERVAL
 	timestamp -= timestamp % OVERTIME_INTERVAL;
@@ -93,22 +114,41 @@ unsigned int getOverTimeID(time_t timestamp)
 	// Check bounds manually
 	if(id < 0)
 	{
-		logg("WARN: getOverTimeID(%llu): %u is negative: %llu", (long long)timestamp, id, (long long)firstTimestamp);
 		// Return first timestamp in case negative timestamp was determined
 		return 0;
 	}
-	else if(id > OVERTIME_SLOTS-1)
+	else if((unsigned int)id == OVERTIME_SLOTS)
 	{
-		logg("WARN: getOverTimeID(%llu): %i is too large: %llu", (long long)timestamp, id, (long long)firstTimestamp);
+		// Possible race-collision (moving of the timeslots is just about to
+		// happen), silently add to the last bin because this is the correct
+		// thing to do
+		return OVERTIME_SLOTS-1;
+	}
+	else if((unsigned int)id > OVERTIME_SLOTS)
+	{
+		// This is definitely wrong. We warn about this (but only once)
+		if(!warned_about_hwclock)
+		{
+			char timestampStr[TIMESTR_SIZE];
+			get_timestr(timestampStr, timestamp, false, false);
+
+			const time_t lastTimestamp = overTime[OVERTIME_SLOTS-1].timestamp;
+			char lastTimestampStr[TIMESTR_SIZE];
+			get_timestr(lastTimestampStr, lastTimestamp, false, false);
+
+			log_warn("Found database entries in the future (%s (%lu), last timestamp for importing: %s (%lu)). "
+			         "Your over-time statistics may be incorrect (found in %s:%d)",
+			         timestampStr, (unsigned long)timestamp,
+			         lastTimestampStr, (unsigned long)lastTimestamp,
+			         short_path(file), line);
+			warned_about_hwclock = true;
+		}
 		// Return last timestamp in case a too large timestamp was determined
 		return OVERTIME_SLOTS-1;
 	}
 
-	if(config.debug & DEBUG_OVERTIME)
-	{
-		// Debug output
-		logg("getOverTimeID(%llu): %i", (long long)timestamp, id);
-	}
+	// Debug output
+	log_debug(DEBUG_OVERTIME, "getOverTimeID(%lu): %i", (unsigned long)timestamp, id);
 
 	return (unsigned int) id;
 }
@@ -131,64 +171,51 @@ void moveOverTimeMemory(const time_t mintime)
 	// The number of slots which will be moved (not garbage collected)
 	const unsigned int remainingSlots = OVERTIME_SLOTS - moveOverTime;
 
-	if(config.debug & DEBUG_OVERTIME)
+	log_debug(DEBUG_OVERTIME, "moveOverTimeMemory(): IS: %lu, SHOULD: %lu, MOVING: %u",
+	          (unsigned long)oldestOverTimeIS, (unsigned long)oldestOverTimeSHOULD, moveOverTime);
+
+	// Nothing to move when the table already starts where it should or
+	// when the clock went backwards
+	if(oldestOverTimeSHOULD <= oldestOverTimeIS)
+		return;
+
+	// The whole table lies behind the window now (the clock has been
+	// stepped forward by more than the window): lay it out afresh from
+	// the oldest slot to keep, as initOverTime() does at startup
+	if(moveOverTime >= OVERTIME_SLOTS)
 	{
-		logg("moveOverTimeMemory(): IS: %llu, SHOULD: %llu, MOVING: %u",
-		     (long long)oldestOverTimeIS, (long long)oldestOverTimeSHOULD, moveOverTime);
+		log_info("The over-time statistics are %u intervals behind, re-initializing them", moveOverTime);
+		for(unsigned int i = 0; i < OVERTIME_SLOTS; i++)
+			initSlot(i, oldestOverTimeSHOULD + OVERTIME_INTERVAL * i);
+		return;
 	}
 
-	// Check if the move over amount is valid. This prevents errors if the
-	// function is called before GC is necessary.
-	if(moveOverTime > 0 && moveOverTime < OVERTIME_SLOTS)
+	// Move overTime memory
+	log_debug(DEBUG_OVERTIME, "moveOverTimeMemory(): Moving overTime %u - %u to 0 - %u",
+	          moveOverTime, moveOverTime+remainingSlots, remainingSlots);
+
+	// Move overTime memory forward to update data structure
+	memmove(&overTime[0],
+		&overTime[moveOverTime],
+		remainingSlots*sizeof(*overTime));
+
+	// Move client-specific overTime memory
+	for(unsigned int clientID = 0; clientID < counters->clients; clientID++)
 	{
-		// Move overTime memory
-		if(config.debug & DEBUG_OVERTIME)
-		{
-			logg("moveOverTimeMemory(): Moving overTime %u - %u to 0 - %u",
-			     moveOverTime, moveOverTime+remainingSlots, remainingSlots);
-		}
+		clientsData *client = getClient(clientID, true);
+		if(!client)
+			continue;
 
-		// Move overTime memory forward to update data structure
-		memmove(&overTime[0],
-		        &overTime[moveOverTime],
-		        remainingSlots*sizeof(*overTime));
+		memmove(&(client->overTime[0]),
+		        &(client->overTime[moveOverTime]),
+		        remainingSlots*sizeof(*client->overTime));
+	}
 
-		// Correct time indices of queries. This is necessary because we just moved the slot this index points to
-		for(int queryID = 0; queryID < counters->queries; queryID++)
-		{
-			// Get query pointer
-			queriesData* query = getQuery(queryID, true);
-			if(query == NULL)
-				continue;
-
-			// Check if the index would become negative if we adjusted it
-			if(((int)query->timeidx - (int)moveOverTime) < 0)
-			{
-				// This should never happen, but we print a warning if it still happens
-				// We don't do anything in this case
-				logg("WARN: moveOverTimeMemory(): overTime time index correction failed (%i: %u / %u)",
-				     queryID, query->timeidx, moveOverTime);
-			}
-			else
-			{
-				query->timeidx -= moveOverTime;
-			}
-		}
-
-		// Move client-specific overTime memory
-		for(int clientID = 0; clientID < counters->clients; clientID++)
-		{
-			memmove(&(getClient(clientID, true)->overTime[0]),
-			        &(getClient(clientID, true)->overTime[moveOverTime]),
-			        remainingSlots*sizeof(int));
-		}
-
-		// Iterate over new overTime region and initialize it
-		for(unsigned int timeidx = remainingSlots; timeidx < OVERTIME_SLOTS ; timeidx++)
-		{
-			// This slot is OVERTIME_INTERVAL seconds after the previous slot
-			const time_t timestamp = overTime[timeidx-1].timestamp + OVERTIME_INTERVAL;
-			initSlot(timeidx, timestamp);
-		}
+	// Iterate over new overTime region and initialize it
+	for(unsigned int timeidx = remainingSlots; timeidx < OVERTIME_SLOTS ; timeidx++)
+	{
+		// This slot is OVERTIME_INTERVAL seconds after the previous slot
+		const time_t timestamp = overTime[timeidx-1].timestamp + OVERTIME_INTERVAL;
+		initSlot(timeidx, timestamp);
 	}
 }

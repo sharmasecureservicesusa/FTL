@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# Only run tests on x86_64, x86_64-musl, and x86_32 targets
-if [[ ${CI} == "true" && "${CIRCLE_JOB}" != "x86_64" &&  "${CIRCLE_JOB}" != "x86_64-musl" && "${CIRCLE_JOB}" != "x86_32" ]]; then
-  echo "Skipping tests (CIRCLE_JOB: ${CIRCLE_JOB})!"
+# Skip tests on targets not supporting them
+if [[ ${TEST} == "false" ]]; then
+  echo "Skipping tests (CI_ARCH: ${CI_ARCH})!"
   exit 0
 fi
 
@@ -15,17 +15,23 @@ fi
 while pidof -s pihole-FTL > /dev/null; do
   pid="$(pidof -s pihole-FTL)"
   echo "Terminating running pihole-FTL process with PID ${pid}"
-  kill $pid
+  kill "$pid"
   sleep 1
 done
 
 # Clean up possible old files from earlier test runs
-rm -f /etc/pihole/gravity.db /etc/pihole/pihole-FTL.db /var/log/pihole.log /var/log/pihole-FTL.log /dev/shm/FTL-*
+rm -rf /etc/pihole /etc/dnsmasq.d /var/log/pihole /dev/shm/FTL-*
+rm -f /tmp/dnsmasq_warnings /tmp/ftl_test_*.json
 
 # Create necessary directories and files
-mkdir -p /home/pihole /etc/pihole /run/pihole /var/log
-touch /var/log/pihole-FTL.log /var/log/pihole.log /run/pihole-FTL.pid /run/pihole-FTL.port
-chown pihole:pihole /etc/pihole /run/pihole /var/log/pihole.log /var/log/pihole-FTL.log /run/pihole-FTL.pid /run/pihole-FTL.port
+mkdir -p /home/pihole /etc/pihole /run/pihole /var/log/pihole /etc/pihole/config_backups /var/www/html
+echo "" > /var/log/pihole/FTL.log
+echo "" > /var/log/pihole/pihole.log
+echo "" > /var/log/pihole/webserver.log
+touch /run/pihole-FTL.pid ptr.log
+touch /etc/pihole/dhcp.leases
+chown -R pihole:pihole /etc/pihole /run/pihole /var/log/pihole
+chown pihole:pihole /run/pihole-FTL.pid
 
 # Copy binary into a location the new user pihole can access
 cp ./pihole-FTL /home/pihole/pihole-FTL
@@ -34,37 +40,58 @@ chmod +x /home/pihole/pihole-FTL
 setcap CAP_NET_BIND_SERVICE+eip /home/pihole/pihole-FTL
 
 # Prepare gravity database
-sqlite3 /etc/pihole/gravity.db < test/gravity.db.sql
+./pihole-FTL sqlite3 /etc/pihole/gravity.db < test/gravity.db.sql
 chown pihole:pihole /etc/pihole/gravity.db
 
 # Prepare pihole-FTL database
 rm -rf /etc/pihole/pihole-FTL.db
-sqlite3 /etc/pihole/pihole-FTL.db < test/pihole-FTL.db.sql
+./pihole-FTL sqlite3 /etc/pihole/pihole-FTL.db < test/pihole-FTL.db.sql
 chown pihole:pihole /etc/pihole/pihole-FTL.db
 
-# Prepare setupVars.conf
-echo "BLOCKING_ENABLED=true" > /etc/pihole/setupVars.conf
+# Prepare TLS key and certificate
+cp test/test.pem /etc/pihole/test.pem
+cp test/test.crt /etc/pihole/test.crt
 
-# Prepare pihole-FTL.conf
-echo -e "DEBUG_ALL=true\nRESOLVE_IPV4=no\nRESOLVE_IPV6=no" > /etc/pihole/pihole-FTL.conf
+# Prepare pihole.toml
+cp test/pihole.toml /etc/pihole/pihole.toml
+chown pihole:pihole /etc/pihole/pihole.toml
 
-# Prepare dnsmasq.conf
-echo -e "log-queries\nlog-facility=/var/log/pihole.log" > /etc/dnsmasq.conf
+# Leave a world-readable CLI password file behind, as an interrupted shutdown
+# can, and keep it open like a local reader could. FTL has to replace it rather
+# than write the new password into it
+printf 'stale\n' > /etc/pihole/cli_pw
+chmod 0666 /etc/pihole/cli_pw
+chown pihole:pihole /etc/pihole/cli_pw
+sleep 600 < /etc/pihole/cli_pw > /dev/null 2>&1 &
+echo $! > /tmp/cli_pw_holder.pid
+
+# Prepare 01-pihole-tests.conf
+mkdir -p /etc/dnsmasq.d
+cp test/01-pihole-tests.conf /etc/dnsmasq.d/01-pihole-tests.conf
+
+# Prepare versions file (read by /api/version)
+cp test/versions /etc/pihole/versions
+
+# Prepare Lua test script
+cp test/broken_lua.lp /var/www/html/broken_lua.lp
+cp test/broken_lua_2.lp /var/www/html/broken_lua_2.lp
+
+# Prepare local powerDNS resolver
+if ! bash test/pdns/setup.sh; then
+  echo "Local PowerDNS setup failed, the DNS tests below cannot pass"
+  exit 1
+fi
 
 # Set restrictive umask
 OLDUMASK=$(umask)
 umask 0022
 
-# Prepare LUA scripts
-mkdir -p /opt/pihole/libs
-wget -O /opt/pihole/libs/inspect.lua https://ftl.pi-hole.net/libraries/inspect.lua
-
-# Terminate running FTL instance (if any)
-if pidof pihole-FTL &> /dev/null; then
-  echo "Terminating running pihole-FTL instance"
-  killall pihole-FTL
-  sleep 2
-fi
+# Set exemplary config value by environment variable
+export FTLCONF_misc_nice="-11"
+export FTLCONF_dns_upstrrr="-11"
+export FTLCONF_debug_api="not_a_bool"
+export FTLCONF_MISC_CHECK_SHMEM=91
+export FTLCONF_files_pcap=$'\001./test/pcap'
 
 # Start FTL
 if ! su pihole -s /bin/sh -c /home/pihole/pihole-FTL; then
@@ -72,39 +99,120 @@ if ! su pihole -s /bin/sh -c /home/pihole/pihole-FTL; then
   exit 1
 fi
 
-# Prepare BATS
-mkdir -p test/libs
-git clone --depth=1 --quiet https://github.com/bats-core/bats-core test/libs/bats > /dev/null
-
-# Block until FTL is ready, retry once per second for 45 seconds
+# Give FTL some time for startup preparations
 sleep 2
 
-# Print versions of pihole-FTL
-echo -n "FTL version: "
-dig TXT CHAOS version.FTL @127.0.0.1 +short
-echo -n "Contained dnsmasq version: "
-dig TXT CHAOS version.bind @127.0.0.1 +short
-
-# Print content of pihole.log and pihole-FTL.log
-#cat /var/log/pihole.log
-#cat /var/log/pihole-FTL.log
-
-# Run tests
-test/libs/bats/bin/bats "test/test_suite.bats"
-RET=$?
-
-if [[ $RET != 0 ]]; then
-  openssl s_client -quiet -connect tricorder.pi-hole.net:9998 2> /dev/null < /var/log/pihole-FTL.log
+# Optionally attach gdb for crash backtraces (opt-in via GDB=1)
+if [[ "${GDB}" == "1" ]]; then
+  echo "handle SIGHUP nostop SIGPIPE nostop SIGTERM nostop SIG32 nostop SIG33 nostop SIG34 nostop SIG35 nostop SIG41 nostop" > /root/.gdbinit
+  gdb -p $(cat /run/pihole-FTL.pid) --ex continue --ex "bt full" &
 fi
 
-# Kill pihole-FTL after having completed tests
-kill $(pidof pihole-FTL)
+# Print versions of pihole-FTL
+echo -n "FTL version (DNS): "
+dig TXT CHAOS version.FTL @127.0.0.1 +short
+echo "FTL verbose version (CLI): "
+/home/pihole/pihole-FTL -vv
+echo -n "Contained dnsmasq version (DNS): "
+dig TXT CHAOS version.bind @127.0.0.1 +short
+
+RET=0
+
+# Prepare BATS
+if [ -z "$BATS" ]; then
+  mkdir -p test/libs
+  git clone --depth=1 --quiet https://github.com/bats-core/bats-core test/libs/bats-core > /dev/null
+  git clone --depth=1 --quiet https://github.com/bats-core/bats-support test/libs/bats-support > /dev/null
+  git clone --depth=1 --quiet https://github.com/bats-core/bats-assert  test/libs/bats-assert > /dev/null
+  git clone --depth=1 --quiet https://github.com/bats-core/bats-file    test/libs/bats-file > /dev/null
+  BATS=${PWD}/test/libs/bats-core/bin/bats
+  # BATS_LIB_PATH needs to be an absolute path for bats to find the libraries
+  BATS_LIB_PATH=${PWD}/test/libs/
+  export BATS_LIB_PATH
+fi
+
+# Run BATS test suite (includes DNS, regex, CLI, config tests;
+# FTL remains running for the pytest API tests afterwards)
+echo "Running BATS test suite..."
+$BATS -p "test/test_suite.bats"
+RET=$?
+
+# Trigger network table update (PARSE_NEIGHBOR_CACHE) so mock-hwaddr
+# devices like ip-127.0.0.1 exist before pytest checks them.
+# RT signal offset 5 maps to PARSE_NEIGHBOR_CACHE in signals.c.
+kill -SIGRTMIN+5 "$(cat /run/pihole-FTL.pid)" 2>/dev/null
+sleep 2
+
+# Run pytest API tests (FTL is still running — BATS no longer terminates it)
+# Skip on riscv64 — the emulated runner is too slow for the full API suite
+if [[ "${CI_ARCH}" != "linux/riscv64" ]]; then
+  echo "Running pytest API tests..."
+  python3 -m pytest test/api/ -v
+  PYTEST_RET=$?
+  if [[ $PYTEST_RET != 0 ]]; then
+    RET=$PYTEST_RET
+  fi
+else
+  echo "Skipping pytest API tests (too slow on ${CI_ARCH})"
+fi
+
+# Restart tests. After pytest, as the restarts perturb the query statistics
+# the API tests assert on.
+$BATS -p "test/restart.bats"
+RESTART_RET=$?
+if [ $RESTART_RET != 0 ]; then
+  RET=$RESTART_RET
+fi
+
+# Run final BATS suite — log validation and FTL termination
+# This runs after both test_suite.bats and pytest to catch any
+# unexpected log messages from the entire run, then terminates FTL.
+echo ""
+echo "Running final log validation..."
+$BATS -p "test/test_final.bats"
+FINAL_RET=$?
+if [[ $FINAL_RET != 0 ]]; then
+  RET=$FINAL_RET
+fi
+
+curl_to_tricorder() {
+  curl --silent --upload-file "${1}" https://tricorder.pi-hole.net
+}
+
+if [[ $RET != 0 ]]; then
+  echo -n "pihole/pihole.log: "
+  curl_to_tricorder /var/log/pihole/pihole.log
+  echo ""
+  echo -n "pihole/FTL.log: "
+  curl_to_tricorder /var/log/pihole/FTL.log
+  echo ""
+  echo -n "ptr.log: "
+  curl_to_tricorder ./ptr.log
+  echo ""
+  echo -n "webserver.log: "
+  curl_to_tricorder /var/log/pihole/webserver.log
+  echo ""
+  echo -n "pihole.toml: "
+  curl_to_tricorder /etc/pihole/pihole.toml
+  echo ""
+fi
 
 # Restore umask
-umask $OLDUMASK
+umask "$OLDUMASK"
+
+# Run performance tests (opt-in via RUN_PERF_TEST=1)
+if [[ "${RUN_PERF_TEST}" == "1" ]]; then
+  if ! su pihole -s /bin/sh -c "/home/pihole/pihole-FTL --perf"; then
+    echo "pihole-FTL --perf failed to start"
+  fi
+fi
 
 # Remove copied file
 rm /home/pihole/pihole-FTL
+
+# Stop local powerDNS resolver
+killall pdns_server
+killall pdns_recursor
 
 # Exit with return code of bats tests
 exit $RET

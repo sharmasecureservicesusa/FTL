@@ -10,21 +10,20 @@
 #ifndef TIMERS_H
 #define TIMERS_H
 
-// Timer enumeration
-enum timers {
-	DATABASE_WRITE_TIMER,
-	EXIT_TIMER,
-	GC_TIMER,
-	LISTS_TIMER,
-	REGEX_TIMER,
-	ARP_TIMER,
-	LAST_TIMER
-	} __attribute__ ((packed));
+#include "enums.h"
+
+#include <stdbool.h>
 
 #define NUMTIMERS LAST_TIMER
 
 void timer_start(const enum timers i);
 double timer_elapsed_msec(const enum timers i);
+double time_diff(struct timespec start, struct timespec end) __attribute__((const));
 void sleepms(const int milliseconds);
+int get_temp_blockingstatus(void);
+double get_temp_blockingstatus_timer(void);
+void set_temp_blockingstatus(const bool status, const double delay);
+void clear_temp_blockingstatus(void);
+void *timer(void *val);
 
 #endif //TIMERS_H

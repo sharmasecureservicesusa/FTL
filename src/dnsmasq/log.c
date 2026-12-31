@@ -1,4 +1,4 @@
-/* dnsmasq is Copyright (c) 2000-2021 Simon Kelley
+/* dnsmasq is Copyright (c) 2000-2026 Simon Kelley
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -15,7 +15,12 @@
 */
 
 #include "dnsmasq.h"
-#include "../log.h"
+/******* Pi-hole modification *******/
+#include "log.h"
+#include "dnsmasq_interface.h"
+#include "main.h"
+#include "files.h"
+/************************************/
 
 #ifdef __ANDROID__
 #  include <android/log.h>
@@ -86,7 +91,7 @@ int log_start(struct passwd *ent_pw, int errfd)
   if (!log_reopen(daemon->log_file))
     {
       send_event(errfd, EVENT_LOG_ERR, errno, daemon->log_file ? daemon->log_file : "");
-      _exit(0);
+      die(_("failed to open log file: %s"), strerror(errno), 1); // Pi-hole modification
     }
 
   /* if queuing is inhibited, make sure we allocate
@@ -98,14 +103,42 @@ int log_start(struct passwd *ent_pw, int errfd)
       entries_alloced = 1;
     }
 
-  /* If we're running as root and going to change uid later,
-     change the ownership here so that the file is always owned by
-     the dnsmasq user. Then logrotate can just copy the owner.
-     Failure of the chown call is OK, (for instance when started as non-root) */
-  if (log_to_file && !log_stderr && ent_pw && ent_pw->pw_uid != 0 && 
-      fchown(log_fd, ent_pw->pw_uid, -1) != 0)
-    ret = errno;
-
+  if (log_to_file && !log_stderr && ent_pw && ent_pw->pw_uid != 0)
+    {
+      struct stat ls, ps;
+      int own_file = 0;
+      
+      /* Only mess with permissions for regular files, not (eg) /dev/null */
+      if (fstat(log_fd, &ls) == 0 && S_ISREG(ls.st_mode))
+	{
+	  /* Pi-hole modification: the path comes from the pihole-owned config,
+	     so only touch a file in our own directories and never a link target */
+	  own_file = in_pihole_dir(daemon->log_file) && lstat(daemon->log_file, &ps) == 0 &&
+	    S_ISREG(ps.st_mode) && ps.st_dev == ls.st_dev && ps.st_ino == ls.st_ino &&
+	    ls.st_nlink == 1;
+	  if (!own_file)
+	    log_warn("Not changing ownership of %s, it is not a regular file in /etc/pihole or /var/log/pihole",
+		     daemon->log_file);
+	}
+      if (own_file)
+	{
+	  /* If we're running as root and going to change uid later,
+	     change the ownership here so that the file is always owned by
+	     the dnsmasq user. Then logrotate can just copy the owner. */
+	  if (fchown(log_fd, ent_pw->pw_uid, -1) != 0)
+	    ret = errno;
+	  
+	  /* If we've created a file with group-id root, we also make
+	     the file group-writable. This gives processes in the root group
+	     write access to the file and avoids the problem that on some systems,
+	     once the file is owned by the dnsmasq user, it can't be written
+	     whilst dnsmasq is running as root during startup.
+	     Failure of the chown call is OK, (for instance when started as non-root). */
+	  if (getgid() == 0 && ls.st_gid == 0 && (ls.st_mode & S_IWGRP) == 0)
+	    (void)fchmod(log_fd, ls.st_mode | S_IWGRP);
+	}
+    }
+  
   return ret;
 }
 
@@ -118,8 +151,11 @@ int log_reopen(char *log_file)
       
       /* NOTE: umask is set to 022 by the time this gets called */
       
+      /* Pi-hole modification: as root, refuse a symbolic link as the log file,
+	 the pihole user owns the directory it is in */
       if (log_file)
-	log_fd = open(log_file, O_WRONLY|O_CREAT|O_APPEND, S_IRUSR|S_IWUSR|S_IRGRP);      
+	log_fd = open(log_file, O_WRONLY|O_CREAT|O_APPEND|(geteuid() == 0 ? O_NOFOLLOW : 0),
+		      S_IRUSR|S_IWUSR|S_IRGRP);
       else
 	{
 #if defined(HAVE_SOLARIS_NETWORK) || defined(__ANDROID__)
@@ -305,6 +341,14 @@ void my_syslog(int priority, const char *format, ...)
   priority &= LOG_PRIMASK;
 #endif
 
+  /*************************** Pi-hole specific logging **************************/
+  char buffer[MAX_MESSAGE + 1u];
+  va_start(ap, format);
+  len = vsnprintf(buffer, MAX_MESSAGE, format, ap) + 1u; /* include zero-terminator */
+  va_end(ap);
+  FTL_dnsmasq_log(buffer, len > MAX_MESSAGE ? MAX_MESSAGE : len);
+  /*******************************************************************************/
+
   if (echo_stderr) 
     {
       fprintf(stderr, "dnsmasq%s: ", func);
@@ -312,6 +356,19 @@ void my_syslog(int priority, const char *format, ...)
       vfprintf(stderr, format, ap);
       va_end(ap);
       fputc('\n', stderr);
+    }
+
+  /* Pi-hole diagnosis system */
+  if(priority == LOG_WARNING)
+    {
+      char *message;
+      va_start(ap, format);
+      if(vasprintf(&message, format, ap) > 0)
+        {
+          dnsmasq_diagnosis_warning(message);
+          free(message);
+        }
+      va_end(ap);
     }
 
   if (log_fd == -1)
@@ -479,8 +536,12 @@ void die(char *message, char *arg1, int exit_code)
   flush_log();
 
   /********** Pi-hole modification *************/
+  if(only_testing)
+    exit(exit_code);
+
   FTL_log_dnsmasq_fatal(message, arg1, errmess);
+
+  // Jump back into main() to exit gracefully
+  longjmp(exit_jmp, exit_code);
   /*********************************************/
-  
-  exit(exit_code);
 }

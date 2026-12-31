@@ -10,18 +10,19 @@
 #ifndef EDNS0_HEADER
 #define EDNS0_HEADER
 
-// assert_sizeof
-#include "static_assert.h"
-
 typedef struct {
-	bool client_set;
-	bool mac_set;
+	bool client_set :1;
+	bool mac_set :1;
+	bool valid :1;
+	int id;
 	char client[ADDRSTRLEN];
 	char mac_byte[6];
 	char mac_text[18];
+	int ede;
 } ednsData;
-ASSERT_SIZEOF(ednsData, 72, 72, 72);
 
-void FTL_parse_pseudoheaders(struct dns_header *header, size_t n, union mysockaddr *peer, ednsData *edns);
+ednsData *getEDNS(const int id);
+const ednsData *peekEDNS(const int id) __attribute__((pure));
+void FTL_parse_pseudoheaders(unsigned char *pheader, const size_t plen);
 
 #endif // EDNS0_HEADER

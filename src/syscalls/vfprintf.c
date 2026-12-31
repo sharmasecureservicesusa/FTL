@@ -8,9 +8,9 @@
 *  This file is copyright under the latest version of the EUPL.
 *  Please see LICENSE file for your rights under this license. */
 
-#include "../FTL.h"
+#include "FTL.h"
 //#include "syscalls.h" is implicitly done in FTL.h
-#include "../log.h"
+#include "log.h"
 
 // itoa implementation using only static memory
 // taken from Kernighan and Ritchie's "The C Programming Language"
@@ -41,10 +41,9 @@ static void itoa(int n, char s[])
 
 	// Reverse string s in place
 	int j;
-	char c;
 	int len = strlen(s);
 	for (i = 0, j = len-1; i<j; i++, j--) {
-		c = s[i];
+		const char c = s[i];
 		s[i] = s[j];
 		s[j] = c;
 	}
@@ -134,27 +133,31 @@ int FTLvfprintf(FILE *stream, const char *file, const char *func, const int line
 		if(buffer != NULL)
 			free(buffer);
 
+		// Restore errno value
+		errno = _errno;
+
 		// Return early, there isn't anything we can do here
 		return length;
 	}
 
 	// Actually write into the requested stream now
-	char *_buffer = buffer;
+	int ret;
 	do
 	{
 		// Reset errno before trying to write
 		errno = 0;
-		// Print buffer into stream and advance working pointer by number of
-		// written bytes
-		_buffer += fputs(_buffer, stream);
+		// Print buffer into stream, fputs() only tells success or failure
+		ret = fputs(buffer, stream);
 	}
-	// Try to write the remaining content into the stream if this failed due
-	// to an interruption by an incoming signal
-	while(_buffer < buffer && errno == EINTR);
+	// Try again if this failed due to an interruption by an incoming signal
+	while(ret == EOF && errno == EINTR);
 
-	// Final error checking (may have faild for some other reason then an
+	// Backup errno value
+	_errno = errno;
+
+	// Final error checking (may have failed for some other reason then an
 	// EINTR = interrupted system call)
-	if(_buffer < buffer)
+	if(ret == EOF)
 	{
 		syscalls_report_error("vfprintf() did not print all characters",
 		                      stream, errno, format, func, file, line);
@@ -162,6 +165,9 @@ int FTLvfprintf(FILE *stream, const char *file, const char *func, const int line
 
 	// Free allocated memory
 	free(buffer);
+
+	// Restore errno value
+	errno = _errno;
 
 	// Return number of written bytes
 	return length;

@@ -14,11 +14,10 @@
 // TYPE_MAX
 #include "datastructure.h"
 
-// assert_sizeof
-#include "static_assert.h"
-
 void initOverTime(void);
-unsigned int getOverTimeID(const time_t timestamp);
+
+#define getOverTimeID(timestamp) _getOverTimeID(timestamp, __FILE__, __LINE__)
+unsigned int _getOverTimeID(const time_t timestamp, const char *file, const int line);
 
 /**
  * Move the overTime slots so the oldest interval starts with mintime. The time
@@ -36,7 +35,6 @@ typedef struct {
 	int forwarded;
 	time_t timestamp;
 } overTimeData;
-ASSERT_SIZEOF(overTimeData, 32, 24, 24);
 
 extern overTimeData *overTime;
 
